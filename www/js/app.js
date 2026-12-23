@@ -655,7 +655,7 @@ SCREENS.settings = async (_, alive) => {
     <button class="btn" id="wipe">Delete everything and start over</button>
     <p class="dim small">Built with Stockfish, chessground and chess.js. Puzzles and opening names from Lichess. Everything stays on this device.</p></div>`;
   $('#back').onclick = goBack;
-  $('#chk').onclick = async () => { await checkUpdate(true); if (update !== 'latest') go('home'); };
+  $('#chk').onclick = async e => { const b = e.target; b.disabled = true; b.textContent = 'Checking...'; await checkUpdate(true); b.disabled = false; b.textContent = 'Check for updates'; if (update !== 'latest' && alive()) go('home'); };
   $('#rem').onchange = async e => {
     S.P.remind.on = e.target.checked;
     if (S.P.remind.on && R.canRemind() && !(await R.askPermission())) { e.target.checked = S.P.remind.on = false; toast('Allow notifications for Chess Coach in your phone settings first.'); }
