@@ -1,0 +1,12 @@
+# never upload the signing key
+*.jks
+*.keystore
+keystore.properties
+local.properties
+node_modules/
+build/
+.gradle/
+.kotlin/
+dist/
+*.apk
+*.log

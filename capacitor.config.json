@@ -1,0 +1,10 @@
+{
+  "appId": "com.chesscoach.pip",
+  "appName": "Chess Coach",
+  "webDir": "www",
+  "backgroundColor": "#302e2b",
+  "plugins": {
+    "SystemBars": { "insetsHandling": "css", "style": "DARK" },
+    "LocalNotifications": { "smallIcon": "ic_stat_pawn", "iconColor": "#81B64C" }
+  }
+}
