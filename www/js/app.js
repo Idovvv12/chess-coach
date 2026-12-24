@@ -11,7 +11,7 @@ const view = $('#view'), tabs = $('#tabs'), modal = $('#modal');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const full = c => (c === 'w' ? 'white' : 'black');
-let lib = [], openings = {}, eng, bg;
+let lib = [], drills = [], openings = {}, eng, bg;
 
 // ---------- small pieces of UI ----------
 const ICONS = {
@@ -102,7 +102,20 @@ const wireUpdate = () => { if ($('#upd')) $('#upd').onclick = () => (update === 
 // ---------- shared numbers ----------
 const weak = () => K.weakSpots(S.games);
 const dueMistakes = () => S.mistakes.filter(p => !p.done && p.due <= Date.now());
-const remindSoon = () => R.schedule(weak()).catch(e => console.warn('reminders', e));
+const remindSoon = () => R.schedule([{ tag: focus() }, ...weak().filter(w => w.tag !== focus())]).catch(e => console.warn('reminders', e));
+// The one topic we work on now. It changes when the learner has it, or picks another.
+const topicOf = t => (S.P.topics[t] ??= K.freshTopic(S.P.puzzle));
+const setFocus = t => { S.P.focus = t; const x = topicOf(t); if (x.solid) { x.solid = 0; x.last = []; } DB.saveP(); };
+function focus() {
+  const f = K.pickFocus(weak(), S.P.topics, S.P.focus);
+  if (f !== S.P.focus) { S.P.focus = f; if (S.P.topics[f]?.solid) setFocus(f); else DB.saveP(); }
+  return f;
+}
+const tagOf = row => Object.keys(K.TAGS).find(k => K.TAGS[k].themes.some(x => row[4].split(' ').includes(x)));
+const dueList = () => [...dueMistakes().map(own => ({ own, tag: own.tag, part: 'Your game' })),
+  ...S.P.redo.filter(r => r.due <= Date.now()).map(r => ({ lib: lib.find(p => p[0] === r.id), tag: r.tag, redo: r.id, part: 'Missed before' })).filter(x => x.lib)];
+const meter = t => { const l = t?.last || [], n = K.topicScore(t); return `<div class="dots wide" role="img" aria-label="${n} of your last ${l.length} right">${Array.from({ length: 10 }, (_, i) => `<i class="${i < l.length ? (l[i] ? 'ok' : 'no') : ''}"></i>`).join('')}</div>
+  <p class="dim small">${t?.solid ? 'Solid! It will come back now and then so you keep it.' : l.length ? `${n} right in your last ${l.length}. Get ${K.GOAL} out of 10 and we move on.` : `Get ${K.GOAL} out of 10 right and we move on.`}</p>`; };
 function credit(kind) { DB.today()[kind]++; DB.saveP(); if (kind !== 'p' || DB.today().p >= 5) remindSoon(); }
 
 // ---------- the board ----------
@@ -122,13 +135,14 @@ function makeBoard(el, { color, onMove }) {
   });
   const b = {
     cg, chess: new Chess(),
-    show(c, { free = false, last, shapes = [], hint } = {}) {
+    show(c, { free = false, last, shapes = [], marks = [] } = {}) {
       b.chess = c;
+      cg.state.dom.bounds.clear(); // the board may have moved since it was last measured
       const dests = new Map();
       if (free) for (const m of c.moves({ verbose: true })) dests.set(m.from, [...(dests.get(m.from) || []), m.to]);
       const turn = full(c.turn());
       cg.set({ fen: c.fen(), turnColor: turn, check: c.inCheck() ? turn : false, lastMove: last ? [last.slice(0, 2), last.slice(2, 4)] : [], selected: undefined,
-        movable: { color: free ? turn : undefined, dests }, highlight: { custom: hint ? new Map([[hint, 'hint']]) : new Map() } });
+        movable: { color: free ? turn : undefined, dests }, highlight: { custom: new Map(marks.map(q => [q, 'hint'])) } });
       cg.setAutoShapes(shapes);
     },
     shapes: s => cg.setAutoShapes(s),
@@ -171,21 +185,30 @@ let study = null; // progress text while games are being analysed in the backgro
 SCREENS.home = () => {
   const d = DB.today(), st = DB.streak(), w = weak()[0], due = dueMistakes().length, unrev = S.games.find(g => !g.opened);
   const hour = new Date().getHours(), hi = hour < 12 ? 'Good morning!' : hour < 18 ? 'Good afternoon!' : 'Good evening!';
+  const f = focus(), T = K.TAGS[f], t = S.P.topics[f], wk = weak().find(x => x.tag === f), done = !!d.l;
   const line = S.P.current ? 'We have a game to finish.' : study ? 'I\'m studying your chess.com games to find what to work on.'
-    : w ? `Let's work on ${K.TAGS[w.tag].title.toLowerCase()}. ${K.TAGS[w.tag].habit}` : 'Play me a game first. Then I can see what you need to work on.';
+    : done ? `Lesson done! Now use it in a game. ${T.habit}` : 'One topic at a time. First the idea, then practice, then a game.';
   const plan = (done, act, title, sub) => `<button class="card tap" data-go="${act}"><span class="tick ${done ? 'done' : ''}">${done ? '✓' : ''}</span><span class="grow"><b>${title}</b><br><span class="dim small">${sub}</span></span>${icon('next')}</button>`;
   view.innerHTML = `<div class="stack">
     <div class="row between"><h1>Chess Coach</h1><div class="row"><span class="pill" aria-label="${st} day streak">🔥 ${st}</span><button class="icon-btn" id="gear" aria-label="Settings">${icon('gear')}</button></div></div>
     ${say(`<p class="head">${hi}</p><p>${line}</p>`)}
-    <button class="btn go big" id="play">${S.P.current ? 'Continue game' : 'Play'}</button>
+    <div class="card stack"><div class="row between"><span class="dim small">What we work on now</span><button class="link" id="chg">Change</button></div>
+      <h2>${T.title}</h2><p class="dim small">${wk ? `${weak()[0].tag === f ? 'Your mistakes cost you the most here' : 'This one keeps coming back'}: ${wk.n} time${wk.n > 1 ? 's' : ''} in your last ${Math.min(S.games.filter(x => x.sum).length, 25)} games.` : 'A good place to start. After a few games I choose from your own mistakes.'}</p>
+      ${meter(t)}<button class="btn ${done ? '' : 'go big'}" id="lesson">${done ? 'Another lesson' : t?.taught ? 'Today\'s lesson' : 'Start the lesson'}</button></div>
+    <button class="btn ${done || S.P.current ? 'go big' : ''}" id="play">${S.P.current ? 'Continue game' : 'Play'}</button>
     ${study ? `<div class="card"><div class="row between"><b>Studying your games</b><span class="dim num" id="studyn">${study.i} of ${study.n}</span></div><div class="bar" style="margin-top:8px"><i id="studyb" style="width:${study.i / study.n * 100}%"></i></div></div>` : ''}
     ${updateCard()}
     <h2>Today's plan</h2>
-    ${plan(d.p >= 10, 'train', 'Train 10 puzzles', d.p >= 10 ? 'Done for today' : `${Math.min(d.p, 10)} of 10${due ? `, ${Math.min(due, 4)} from your own games` : ''}`)}
-    ${plan(d.g > 0, 'play', 'Play a game', `Against me, at level ${S.P.level}`)}
+    ${plan(done, 'train', 'Do the lesson', `${T.title}, about 10 minutes`)}
+    ${plan(d.g > 0, 'play', 'Use it in a game', `Against me, at level ${S.P.level}`)}
     ${plan(d.r > 0, 'review', 'Review a game', unrev ? `Your game against ${esc(unrev.opp)}` : 'Learn from what you played')}
     <div class="row"><div class="card stat grow"><b class="num">${S.P.level}</b><span class="dim small">Your level</span></div><div class="card stat grow"><b class="num">${S.P.puzzle}</b><span class="dim small">Puzzle rating</span></div></div></div>`;
   wireUpdate();
+  $('#lesson').onclick = () => go('session', { kind: 'today' });
+  $('#chg').onclick = async () => {
+    const v = await sheet(`<h2>What do you want to work on?</h2><div class="pick">${Object.keys(K.TAGS).map(k => `<button class="btn sm ${k === f ? 'go' : ''}" data-v="${k}">${K.TAGS[k].title}</button>`).join('')}</div>`);
+    if (v && v !== f) { setFocus(v); remindSoon(); refresh('home'); }
+  };
   $('#gear').onclick = () => go('settings');
   $('#play').onclick = () => (S.P.current ? go('game') : go('play'));
   tap('[data-go]', b => ({ train: () => go('session', { kind: 'today' }), play: () => (S.P.current ? go('game') : go('play')), review: () => (unrev ? go('review', unrev.id) : go('games')) })[b.dataset.go]());
@@ -211,7 +234,7 @@ SCREENS.play = () => {
   });
   if ($('#cont')) $('#cont').onclick = () => go('game');
   $('#start').onclick = () => {
-    S.P.current = { moves: [], color: s.color === 'random' ? (Math.random() < .5 ? 'w' : 'b') : s.color, level: Math.max(250, S.P.level + s.diff), assists: 0 };
+    S.P.current = { moves: [], color: s.color === 'random' ? (Math.random() < .5 ? 'w' : 'b') : s.color, level: Math.max(250, S.P.level + s.diff), assists: 0, goal: S.P.coach === 'off' ? null : focus(), slips: 0 };
     DB.saveP(); go('game', null, { replace: true });
   };
 };
@@ -237,9 +260,9 @@ SCREENS.game = (_, alive) => {
   const setBusy = v => { busy = v; $('#undo').disabled = v || G.moves.length < 2; $('#hint').disabled = v; };
   const think = () => { const fen = c.fen(); pre = { fen, p: K.evaluate(eng, fen, { depth: 14, movetime: 1000, multipv: 3 }) }; pre.p.catch(() => {}); };
 
-  function userTurn(shapes = []) {
+  function userTurn(shapes = [], marks = []) {
     hintStep = 0; setBusy(false); material(); think();
-    b.show(c, { free: true, last: last(), shapes });
+    b.show(c, { free: true, last: last(), shapes, marks });
   }
 
   async function userMove(u) {
@@ -253,17 +276,19 @@ SCREENS.game = (_, alive) => {
       if (!alive()) return;
       const j = K.judge({ fen, uci: u, pre: pv, post, prevUci, prevLoss, book: inBook() }), e = K.explain({ fen, uci: u, pre: pv, post, cls: j.cls, who: 'me', ply: G.moves.length });
       note = { ...j, ...e, u };
+      const onGoal = G.goal && e.tag === G.goal && K.SERIOUS.has(j.cls), q = e.side === 'missed' ? K.clue(fen, pv.lines[0].pv[0]) : null;
+      if (onGoal && warnDone !== K.posKey(fen)) { G.slips++; DB.saveP(); }
       const stop = K.SERIOUS.has(j.cls) && (S.P.coach === 'full' ? j.loss >= 12 : j.loss >= 20);
       if (stop && warnDone !== K.posKey(fen)) {
-        sound('bad'); b.shapes([mark(u, j.cls)]);
-        talk(`<p class="head">${badge(j.cls)}Hold on a second</p><p>${esc(e.side === 'missed' ? 'There is something much better here. ' + K.TAGS[e.tag].habit : e.text)}</p>
+        sound('bad'); b.shapes([mark(u, j.cls), ...(q || !post.lines[0].pv[0] ? [] : [arrow(post.lines[0].pv[0], 'red')])]);
+        talk(`<p class="head">${badge(j.cls)}${onGoal ? 'This is what we practice!' : 'Hold on a second'}</p><p>${esc(q ? 'There is something much better here. ' + q.text : e.text)}</p>
           <div class="acts"><button class="btn go sm" id="tb">Try again</button><button class="btn sm" id="keep">Keep it</button></div>`, 'hmm');
         const again = await new Promise(r => { $('#tb').onclick = () => r(true); $('#keep').onclick = () => r(false); });
         if (!alive()) return;
         if (again) {
           c.undo(); G.assists++; warnDone = K.posKey(fen); DB.saveP();
-          talk(`<p>${esc(K.TAGS[e.tag].habit)}</p><p>Take your time.</p>`);
-          return userTurn();
+          talk(`<p>${esc(q ? q.text : K.TAGS[e.tag].habit)}</p><p>Take your time.</p>`);
+          return userTurn([], q?.sq);
         }
       }
     }
@@ -314,6 +339,7 @@ SCREENS.game = (_, alive) => {
     await wait(500); if (!alive()) return;
     const v = await sheet(`<div class="row">${pip(result === 1 ? 'wow' : 'happy').replace('class="pip"', 'class="pip" width="72"')}<div><h1>${result === 1 ? 'You won!' : result ? 'Draw' : 'I won this one'}</h1><p class="dim">${why}</p></div></div>
       <div class="card row between"><span>Your level</span><b class="num">${S.P.level} <span class="${diff >= 0 ? 'up' : 'down'}">${diff >= 0 ? '+' : ''}${diff}</span></b></div>
+      ${G.goal && game.moves.length >= 6 ? `<div class="card"><b>${G.slips ? 'Our goal needs more work' : 'Goal reached!'}</b><p class="dim small">${K.TAGS[G.goal].title}: ${G.slips ? `it happened ${G.slips} time${G.slips > 1 ? 's' : ''} this game.` : 'it didn\'t happen once this game.'}</p></div>` : ''}
       ${game.moves.length >= 6 ? '<button class="btn go big" data-v="review">Game review</button>' : ''}<div class="row"><button class="btn" data-v="play">Play again</button><button class="btn" data-v="home">Home</button></div>`, { lock: true });
     if (v === 'review') go('review', game.id, { replace: true }); else go(v);
   }
@@ -328,16 +354,17 @@ SCREENS.game = (_, alive) => {
     if (busy) return;
     const p = pre, { lines } = await p.p;
     if (!alive() || busy || p !== pre) return;
-    const u = lines[0].pv[0], pc = K.NAME[c.get(u.slice(0, 2)).type], why = K.describe(c.fen(), u);
-    if (hintStep++ === 0) { G.assists++; DB.saveP(); talk(`<p>Look at your ${pc} on ${u.slice(0, 2)}. Where could it do more?</p><p class="small">Tap Hint again to see the move.</p>`); b.show(c, { free: true, last: last(), hint: u.slice(0, 2) }); }
-    else { talk(`<p>Try <b>${esc(K.san(c.fen(), u))}</b>${why ? `. It ${esc(why)}` : ''}.</p>`); b.show(c, { free: true, last: last(), shapes: [arrow(u)] }); }
+    const u = lines[0].pv[0], from = u.slice(0, 2), pc = K.NAME[c.get(from).type], why = K.describe(c.fen(), u), q = K.clue(c.fen(), u), opt = { free: true, last: last() }, more = '<p class="small">Tap Hint again if you need more.</p>';
+    if (hintStep++ === 0) { talk(`<p>${esc(q.text)}</p>${more}`); b.show(c, { ...opt, marks: q.sq }); }
+    else if (hintStep === 2) { G.assists++; DB.saveP(); talk(`<p>Look at your ${pc} on ${from}. Where could it do more?</p>${more}`); b.show(c, { ...opt, marks: [from] }); }
+    else { talk(`<p>Try <b>${esc(K.san(c.fen(), u))}</b>${why ? `. It ${esc(why)}` : ''}.</p>`); b.show(c, { ...opt, shapes: [arrow(u)] }); }
   };
   $('#flag').onclick = async () => {
     if (await sheet('<h2>Resign this game?</h2><p class="dim">You can still win games that look lost, especially at this level.</p><button class="btn go" data-v="no">Keep playing</button><button class="btn" data-v="yes">Resign</button>') === 'yes' && alive()) { eng.stop(); epoch++; const e = epoch; alive = () => epoch === e; finish(true); }
   };
 
   if (c.isGameOver()) return finish();
-  talk(`<p>${G.moves.length ? 'Welcome back! Let\'s continue.' : `Good luck! You play ${full(G.color)}.`}</p>`);
+  talk(`<p>${G.moves.length ? 'Welcome back! Let\'s continue.' : `Good luck! You play ${full(G.color)}.`}</p>${G.goal ? `<p><b>Goal for this game:</b> ${esc(K.TAGS[G.goal].habit)}</p>` : ''}`);
   if (c.turn() === G.color) userTurn(); else botMove();
 };
 
@@ -470,14 +497,14 @@ SCREENS.steps = async ({ id, ply }, alive) => {
   function tryAgain() {
     playing++;
     const m = rev.moves[ply - 1], fen = fens[ply - 1], reset = () => b.show(new Chess(fen), { free: true, last: rev.moves[ply - 2]?.uci });
-    talk(`<p class="head">Find a better move</p><p>${esc(K.TAGS[m.tag]?.habit || 'Look at every check and capture first.')}</p>`); reset();
+    const q = K.clue(fen, m.best); talk(`<p class="head">Find a better move</p><p>${esc(q.text)}</p>`); reset();
     $('#ctl').innerHTML = `<button data-a="stay">${icon('back')}Back</button><button data-a="show">${icon('eye')}Show answer</button>`;
     onTry = async u => {
       const mine = ++playing, c = new Chess(fen); c.move(K.parse(u)); b.show(c, { last: u });
       const r = await check(fen, u, m.best); if (!alive() || playing !== mine) return;
-      sound(r.ok ? 'good' : 'bad'); b.shapes([mark(u, r.ok ? 'best' : 'mistake')]);
+      sound(r.ok ? 'good' : 'bad'); b.shapes([mark(u, r.ok ? 'best' : 'mistake'), ...(r.reply ? [arrow(r.reply, 'red')] : [])]);
       talk(r.ok ? `<p class="head">${badge('best')}Yes, that's it!</p><p>${esc(r.text)}</p>` : `<p class="head">${badge('mistake')}Not this one</p><p>${esc(r.text)}</p>`, r.ok ? 'wow' : 'hmm');
-      if (!r.ok) { await wait(1800); if (alive() && playing === mine) reset(); }
+      if (!r.ok) { await wait(3200); if (alive() && playing === mine) reset(); }
     };
   }
   $('#ctl').onclick = e => {
@@ -496,129 +523,257 @@ async function check(fen, uci, best) {
   if (uci === best || c.isCheckmate()) { const why = K.describe(fen, uci); return { ok: true, text: `${K.san(fen, uci)} ${why || 'is the strongest move here'}.` }; }
   const o = { depth: 13, movetime: 450, multipv: 2 }, pre = await K.evaluate(eng, fen, o), post = await K.evaluate(eng, c.fen(), o);
   const j = K.judge({ fen, uci, pre, post }), why = K.describe(fen, uci);
+  const mate = pre.lines[0].mate;
+  if (mate > 0 && mate <= 3 && !(post.lines[0].mate < 0)) { const p = K.punish({ fen, uci, post }); return { ok: false, text: p?.text || `${K.san(fen, uci)} is strong, but you can checkmate${mate === 1 ? ' right now' : ` in ${mate}`}.`, reply: p?.reply }; }
   if (j.loss < 4) return { ok: true, text: `${K.san(fen, uci)} also works well${why ? `. It ${why}` : ''}.` };
   const e = K.explain({ fen, uci, pre, post, cls: K.BAD.has(j.cls) ? j.cls : 'inaccuracy' });
-  return { ok: false, text: e.side === 'missed' || e.tag === 'positional' || e.tag === 'opening' || e.tag === 'endgame' ? 'There is something stronger. Check every capture and check first.' : e.text };
+  const vague = e.side === 'missed' || ['positional', 'opening', 'endgame'].includes(e.tag), p = K.punish({ fen, uci, post });
+  if (!vague) return { ok: false, text: e.text, reply: post.lines[0].pv[0] };
+  return { ok: false, text: p?.text || `${K.san(fen, uci)} misses something much better.`, reply: p?.reply };
 }
 
 // ---------- puzzles ----------
 SCREENS.puzzles = () => {
-  const due = dueMistakes().length, w = weak(), order = [...w.map(x => x.tag), ...Object.keys(K.TAGS).filter(t => !w.some(x => x.tag === t))];
-  view.innerHTML = `<div class="stack"><div class="row between"><h1>Puzzles</h1><span class="pill num">${S.P.puzzle}</span></div>
-    ${say(`<p>${w.length ? `I picked today's puzzles for you: mostly ${K.TAGS[w[0].tag].title.toLowerCase()}.` : 'Solve a few puzzles. After your first reviewed game I\'ll pick them to match your weak spots.'}</p>`)}
-    <button class="btn go big" id="tr">Today's training</button>
-    <button class="card tap" id="mis"><span class="grow"><b>My mistakes</b><br><span class="dim small">${due ? `${due} position${due > 1 ? 's' : ''} from your games to fix` : S.mistakes.length ? 'All done for now. They come back so you remember them.' : 'Appears after your first game review'}</span></span>${icon('next')}</button>
-    <h2>Practice one topic</h2><div class="grid2">${order.map(t => { const s = S.P.themes[t], sp = w.slice(0, 3).some(x => x.tag === t); return `<button class="tile" data-tag="${t}"><span>${K.TAGS[t].title}</span><span class="small ${sp ? 'down' : 'dim'}">${sp ? 'Weak spot' : s ? `${Math.round(s.ok / s.n * 100)}% solved` : 'Not tried yet'}</span></button>`; }).join('')}</div></div>`;
+  const due = dueList().length, w = weak(), f = focus(), order = [f, ...w.map(x => x.tag).filter(t => t !== f), ...Object.keys(K.TAGS).filter(t => t !== f && !w.some(x => x.tag === t))];
+  const state = t => { const x = S.P.topics[t]; return x?.solid ? ['up', 'Solid'] : t === f ? ['up', 'Your focus'] : x?.taught ? ['dim', `${K.topicScore(x)} of ${K.GOAL} right`] : w.slice(0, 3).some(x => x.tag === t) ? ['down', 'Weak spot'] : ['dim', 'New']; };
+  view.innerHTML = `<div class="stack"><div class="row between"><h1>Training</h1><span class="pill num">${S.P.puzzle}</span></div>
+    <button class="btn go big" id="tr">Today's lesson</button>
+    <button class="card tap" id="mis"><span class="grow"><b>Fix old mistakes</b><br><span class="dim small">${due ? `${due} position${due > 1 ? 's' : ''} you missed before` : 'Nothing due today. What you miss comes back here.'}</span></span>${icon('next')}</button>
+    <button class="card tap" id="safe"><span class="grow"><b>Is it safe?</b><br><span class="dim small">10 moves. Say which ones lose something.</span></span>${icon('next')}</button>
+    <button class="card tap" id="mix"><span class="grow"><b>Mixed puzzles</b><br><span class="dim small">No topic given, like in a real game</span></span>${icon('next')}</button>
+    <h2>Lessons by topic</h2><div class="grid2">${order.map(t => { const [c, s] = state(t); return `<button class="tile" data-tag="${t}"><span>${K.TAGS[t].title}</span><span class="small ${c}">${s}</span></button>`; }).join('')}</div></div>`;
   $('#tr').onclick = () => go('session', { kind: 'today' });
-  $('#mis').onclick = () => (due ? go('session', { kind: 'mistakes' }) : toast(S.mistakes.length ? 'Nothing due right now. Try today\'s training.' : 'Play and review a game first.'));
+  $('#mis').onclick = () => (due ? go('session', { kind: 'mistakes' }) : toast('Nothing due today. Try a lesson.'));
+  $('#safe').onclick = () => go('session', { kind: 'safe' }); $('#mix').onclick = () => go('session', { kind: 'mixed' });
   tap('[data-tag]', b => go('session', { kind: 'tag', tag: b.dataset.tag }));
 };
 
+// A lesson is a list of steps: idea cards, "find the loose pieces", "is it safe?", puzzles and old mistakes.
 SCREENS.session = async ({ kind, tag, id }, alive) => {
   const P = S.P, seen = new Set(P.seen), startRating = P.puzzle, results = [];
-  const items = kind === 'mistakes' ? dueMistakes().slice(0, 10).map(own => ({ own })) : kind === 'game' ? S.mistakes.filter(m => m.gameId === id && !m.done).map(own => ({ own }))
-    : kind === 'tag' ? K.pickPuzzles(lib, { n: 10, rating: P.puzzle, themes: K.TAGS[tag].themes, seen }).map(l => ({ lib: l, tag }))
-    : K.buildSession({ lib, mistakes: S.mistakes, weak: weak(), rating: P.puzzle, seen });
+  if (kind === 'today') tag = focus();
+  const lesson = kind === 'today' || kind === 'tag', wasSolid = lesson && topicOf(tag).solid;
+  const items = lesson ? K.buildLesson({ lib, drills, tag, topic: topicOf(tag), mistakes: S.mistakes, redo: P.redo, seen })
+    : kind === 'mistakes' ? dueList().slice(0, 10) : kind === 'game' ? S.mistakes.filter(m => m.gameId === id && !m.done).map(own => ({ own, tag: own.tag, part: 'Your game' }))
+    : kind === 'safe' ? K.pickDrills(drills, { n: 10, rating: P.puzzle - 100, seen }).map(d => ({ drill: d, tag: d[4], part: 'Is it safe?' }))
+    : K.pickPuzzles(lib, { n: 10, rating: P.puzzle - 50, seen }).map(l => ({ lib: l, tag: tagOf(l), part: 'Mixed' }));
   if (!items.length) { toast('You solved every puzzle here!'); return goBack(); }
   view.className = 'full';
-  view.innerHTML = `<div class="top"><button class="icon-btn" id="back" aria-label="Back">${icon('back')}</button><div class="dots" id="dots" role="img" aria-label="Progress"></div><span class="pill num" id="pr"></span></div>
+  view.innerHTML = `<div class="top"><button class="icon-btn" id="back" aria-label="Back">${icon('back')}</button><div class="dots" id="dots" role="img" aria-label="Progress"></div></div>
     <div class="talk" id="talk" aria-live="polite"></div><div class="board" id="bd"></div><div class="under row between"><b id="who"></b><span class="dim small" id="src"></span></div><div class="ctl" id="ctl"></div>`;
   $('#back').onclick = goBack;
-  const talk = (h, mood) => ($('#talk').innerHTML = say(h, mood)), ctl = h => ($('#ctl').innerHTML = h);
+  const talk = (h, mood) => { $('#talk').innerHTML = say(h, mood); $('#talk').scrollTop = 0; };
+  let act = {};
+  const ctl = (list, on) => { act = on; $('#ctl').innerHTML = list.map(([k, t, i, main]) => `<button data-a="${k}" class="${main === true ? 'main' : main || ''}">${i ? icon(i) : ''}${t}</button>`).join(''); };
+  $('#ctl').onclick = e => act[e.target.closest('[data-a]')?.dataset.a]?.();
+  const board = (color, onMove) => { $('#bd').innerHTML = ''; return makeBoard($('#bd'), { color, onMove }); };
+  const head = (cls, t) => `<p class="head">${badge(cls)}${t}</p>`, NEXT = ['next', 'Next', '', true];
+
   for (let i = 0; i < items.length; i++) {
-    $('#dots').innerHTML = items.map((_, j) => `<i class="${j < i ? (results[j] ? 'ok' : 'no') : j === i ? 'now' : ''}"></i>`).join(''); $('#pr').textContent = P.puzzle;
-    const ok = await solve(items[i]);
+    const it = items[i];
+    $('#dots').innerHTML = items.map((_, j) => `<i class="${j < i ? (results[j] === false ? 'no' : 'ok') : j === i ? 'now' : ''}"></i>`).join('');
+    $('#src').textContent = it.part;
+    const ok = await (it.card ? showCard : it.loose ? findLoose : it.drill ? isItSafe : solve)(it);
     if (!alive()) return;
     results.push(ok);
+    // what you miss comes back once at the end, while you still remember why
+    if (ok === false && !it.retry && !it.loose && items.filter(x => x.retry).length < 3) items.push({ ...it, retry: true, guide: false, part: 'Once more' });
   }
-  const good = results.filter(Boolean).length, d = P.puzzle - startRating, t = weak()[0];
-  sound('win');
-  view.className = '';
-  view.innerHTML = `<div class="stack" style="padding-top:24px">${say(`<p class="head">${good === results.length ? 'Perfect!' : good >= results.length * .6 ? 'Nice work!' : 'Good effort!'}</p><p>${good < results.length ? 'The ones you missed will help you most. ' : ''}${esc(tag ? K.TAGS[tag].habit : t ? K.TAGS[t.tag].habit : 'See you tomorrow!')}</p>`, 'wow')}
-    <div class="row"><div class="card stat grow"><b class="num">${good} of ${results.length}</b><span class="dim small">Solved first try</span></div><div class="card stat grow"><b class="num">${P.puzzle} <span class="${d >= 0 ? 'up' : 'down'}" style="font-size:18px">${d >= 0 ? '+' : ''}${d}</span></b><span class="dim small">Puzzle rating</span></div></div>
-    <p class="dim">🔥 ${DB.streak()}-day streak</p>
-    <button class="btn go big" id="more">Train more</button><button class="btn" id="home">Home</button></div>`;
-  $('#more').onclick = () => go('session', { kind: kind === 'tag' ? 'tag' : 'today', tag }, { replace: true }); $('#home').onclick = () => go('home');
+  finishLesson();
 
+  function save(it, ok, rating) {
+    if (it.retry) return;
+    if (it.tag && (!it.drill || K.SAFETY.has(it.tag))) P.topics[it.tag] = K.practise(topicOf(it.tag), ok, rating ?? topicOf(it.tag).r);
+    if (it.own) { const k = S.mistakes.findIndex(m => m.id === it.own.id); if (k >= 0) S.mistakes[k] = K.reschedule(S.mistakes[k], ok); DB.saveMistakes(); }
+    else if (it.redo) P.redo = P.redo.map(r => (r.id === it.redo ? K.reschedule(r, ok) : r)).filter(r => !r.done);
+    else if (it.lib) {
+      P.puzzle = K.newRating(P.puzzle, rating, ok ? 1 : 0, P.puzzled++ < 20 ? 40 : 20);
+      if (!ok) P.redo = [...P.redo, K.reschedule({ id: it.lib[0], tag: it.tag, box: 0 }, false)].slice(-60);
+    }
+    const key = it.lib?.[0] || it.drill?.[0];
+    if (key) P.seen = [...P.seen, key].slice(-4000);
+    credit('p');
+  }
+
+  // Plays moves on the board one by one with a sentence for each.
+  async function replay(b, fen, steps, first) {
+    const c = new Chess(fen); b.show(c, { last: first });
+    for (const s of steps) {
+      await wait(900); if (!alive()) return;
+      moveSound(c.move(K.parse(s.u))); b.show(c, { last: s.u, shapes: s.mine ? s.hits.map(h => arrow(h, 'red')) : [arrow(s.u, 'red')] });
+      talk(`<p>${esc(s.text)}</p>`);
+      await wait(1500); if (!alive()) return;
+    }
+  }
+
+  // ----- the idea -----
+  function showCard(it) {
+    return new Promise(done => {
+      const k = it.card, c = new Chess(k.fen), mine = k.play || k.any || k.safe, b = board(c.turn(), mine && tryMove), T = K.TAGS[it.tag];
+      const reset = (shapes = []) => b.show(c, { free: !!mine, marks: k.sq, shapes });
+      const base = [...(k.a || []).map(u => arrow(u)), ...(k.r || []).map(u => arrow(u, 'red'))];
+      $('#who').textContent = T.title;
+      talk(`<p>${esc(k.say)}</p>`); reset(base);
+      if (!mine) return ctl([NEXT], { next: () => done(null) });
+      const show = ['show', 'Show me', 'eye'];
+      ctl([show], { show: () => { const u = k.play || k.any?.[0] || c.moves({ verbose: true }).map(K.toUci).find(good); reset([arrow(u)]); talk(`<p>${esc(K.san(k.fen, u))} is the move. Play it.</p>`); } });
+      function good(u) { const d = new Chess(k.fen); d.move(K.parse(u)); return !K.winnable(d).length; }
+      async function tryMove(u) {
+        const d = new Chess(k.fen); moveSound(d.move(K.parse(u))); b.show(d, { last: u });
+        let r;
+        if (k.safe) r = good(u) ? { ok: true, text: 'Nothing can take it there. That quick look before you let go is the most useful habit in chess.' } : (({ type, square }) => ({ ok: false, text: `Your ${K.NAME[type]} on ${square} can be taken by the ${K.NAME[d.get(d.attackers(square, d.turn())[0]).type]}. Look again.` }))(K.winnable(d)[0]);
+        else if (k.any) r = k.any.includes(u) ? { ok: true, text: `${K.san(k.fen, u)} ${K.describe(k.fen, u) || 'is exactly right'}.` } : { ok: false, text: k.no };
+        else { r = await check(k.fen, u, k.play); if (!alive()) return; }
+        if (!r.ok) { sound('bad'); b.shapes([mark(u, 'mistake')]); talk(`${head('mistake', 'Not this one')}<p>${esc(r.text)}</p>`, 'hmm'); await wait(1600); if (alive()) reset(); return; }
+        sound('good'); b.shapes([mark(u, 'best')]);
+        talk(`${head('best', 'Yes!')}<p>${esc(r.text)}</p><p><b>${esc(T.habit)}</b></p>`, 'wow');
+        ctl([['next', it.last ? 'Let\'s practice' : 'Next', '', true]], { next: () => { if (it.last) { topicOf(it.tag).taught = Date.now(); DB.saveP(); } done(null); } });
+      }
+    });
+  }
+
+  // ----- find the pieces nobody protects -----
+  function findLoose(it) {
+    return new Promise(done => {
+      const { fen, side, sq, mine } = it.loose, c = new Chess(fen), them = side === 'w' ? 'b' : 'w', b = board(mine ? side : them), found = new Set(), n = sq.length;
+      let misses = 0;
+      $('#who').textContent = 'Loose pieces';
+      const draw = shapes => b.show(c, { marks: [...found], shapes }), ask = `Tap every ${full(side)} piece that nobody protects. ${n > 1 ? `There are ${n}.` : 'There is one.'}`;
+      const end = () => {
+        $('#bd').onpointerdown = null; credit('p'); sound('good'); draw([]);
+        talk(`${head('best', misses > 1 ? 'Now you see them' : 'Sharp eyes!')}<p>${mine ? 'These are your weak points. Protect them, or keep them away from enemy pieces.' : 'Loose pieces are your targets. Look for a move that attacks one of them, or two at once.'}</p>`, 'wow');
+        ctl([NEXT], { next: () => done(misses <= 1) });
+      };
+      talk(`<p>${ask}</p><p class="small">Pawns and kings don't count.</p>`); draw([]);
+      ctl([['show', 'Show me', 'eye']], { show: () => { misses = 9; sq.forEach(s => found.add(s)); end(); } });
+      $('#bd').onpointerdown = e => {
+        const s = b.cg.getKeyAtDomPos([e.clientX, e.clientY]), p = s && c.get(s);
+        if (!p || p.color !== side || 'pk'.includes(p.type) || found.has(s)) return;
+        if (sq.includes(s)) { found.add(s); sound('move'); draw([]); return found.size === n ? end() : talk(`<p>Yes, the ${K.NAME[p.type]} on ${s}.</p><p>${n - found.size} more.</p>`); }
+        const g = c.attackers(s, side)[0]; misses++; sound('bad');
+        draw([{ orig: g, dest: s, brush: 'blue' }]); talk(`<p>The ${K.NAME[p.type]} on ${s} is protected by the ${K.NAME[c.get(g).type]} on ${g}.</p><p class="small">${ask}</p>`, 'hmm');
+      };
+    });
+  }
+
+  // ----- would you play this move? -----
+  function isItSafe(it) {
+    return new Promise(done => {
+      const [, fen, u, safe, , rating, text, line] = it.drill, c = new Chess(fen), color = c.turn(), b = board(color), san = K.san(fen, u);
+      $('#who').textContent = `You play ${full(color)}`;
+      talk(`<p class="head">Is ${esc(san)} safe?</p><p>Picture the move on the board. Then look at every check and every capture they have.</p>`);
+      b.show(c, { shapes: [arrow(u, 'blue')] });
+      const answer = async said => {
+        const ok = said === !!safe; ctl([], {}); save(it, ok, rating); sound(ok ? 'good' : 'bad');
+        const why = async () => {
+          ctl([], {});
+          const d = new Chess(fen); moveSound(d.move(K.parse(u))); b.show(d, { last: u });
+          talk(`${head(ok ? 'best' : 'mistake', ok ? (safe ? 'Right, it is safe' : 'Right, it is not safe') : safe ? 'This one is safe' : 'This one is not safe')}<p>${esc(text)}</p>${ok || safe ? '' : `<p><b>${esc(K.TAGS[it.tag].habit)}</b></p>`}`, ok ? 'wow' : 'hmm');
+          for (const r of line ? line.split(' ').slice(0, 3) : []) { await wait(1000); if (!alive()) return; moveSound(d.move(K.parse(r))); b.show(d, { last: r, shapes: [arrow(r, d.turn() === color ? 'red' : 'green')] }); }
+          ctl([...(line ? [['why', 'Again', 'retry']] : []), NEXT], { why, next: () => done(ok) });
+        };
+        why();
+      };
+      ctl([['no', 'Not safe', '', 'main bad'], ['yes', 'Safe', '', true]], { yes: () => answer(true), no: () => answer(false) });
+    });
+  }
+
+  // ----- a puzzle, with help that grows step by step -----
   function solve(it) {
     return new Promise(done => {
-      const own = it.own, row = it.lib, moves = own ? [own.best] : row[2].split(' ').slice(1), c = new Chess(own ? own.fen : row[1]);
-      const color = own ? c.turn() : c.turn() === 'w' ? 'b' : 'w';
-      let step = 0, failed = false, lastU = null, hints = 0, locked = false;
-      $('#bd').innerHTML = '';
-      const b = makeBoard($('#bd'), { color, onMove: tryMove });
-      const ready = () => b.show(c, { free: true, last: lastU });
-      $('#who').textContent = `${color === 'w' ? 'White' : 'Black'} to move`; $('#src').textContent = own ? 'From your own game' : `Puzzle ${row[3]}`;
-      const intro = own ? `<p class="head">You had this position in a game</p><p>You played ${esc(K.san(own.fen, own.played))}. Find something better.</p>` : `<p class="head">Your turn</p><p>Find the best move for ${full(color)}.</p>`;
-      const buttons = () => ctl(`<button data-a="hint">${icon('bulb')}Hint</button><button data-a="sol">${icon('eye')}Show answer</button>`);
+      const own = it.own, row = it.lib, moves = own ? [own.best] : row[2].split(' ').slice(1), c = new Chess(own ? own.fen : row[1]), T = K.TAGS[it.tag];
+      const color = own ? c.turn() : c.turn() === 'w' ? 'b' : 'w', setup = own ? null : row[2].split(' ')[0];
+      let step = 0, failed = false, lastU = setup, clues = 0, wrong = 0, locked = false, start = own?.fen;
+      const b = board(color, tryMove), ready = (o = {}) => b.show(c, { free: true, last: lastU, ...o });
+      $('#who').textContent = `${color === 'w' ? 'White' : 'Black'} to move`;
+      const HELP = [['clue', 'Clue', 'bulb'], ['sol', 'Show answer', 'eye']], help = { clue, sol: solution };
+      const fail = () => { if (!failed) { failed = true; save(it, false, row?.[3]); } };
+
       async function begin() {
-        talk(intro); buttons();
-        if (!own) { b.show(c); locked = true; await wait(700); if (!alive()) return; lastU = row[2].split(' ')[0]; moveSound(c.move(K.parse(lastU))); locked = false; }
-        ready();
+        ctl([], {});
+        if (!own) { b.show(c); locked = true; await wait(700); if (!alive()) return; moveSound(c.move(K.parse(setup))); start = c.fen(); locked = false; }
+        ready(); ctl(HELP, help);
+        if (it.guide) { talk(`<p class="head">Let's do the first one together</p><p>${esc(K.clue(start, moves[0]).text)}</p>`); clues = 1; return ready({ marks: K.clue(start, moves[0]).sq }); }
+        talk(own ? `<p class="head">You had this position in a game</p><p>You played ${esc(K.san(own.fen, own.played))}. Find something better.</p>`
+          : it.retry || it.redo ? '<p class="head">You missed this one before</p><p>What was the idea?</p>'
+          : `<p class="head">Your turn</p><p>${esc(it.part === 'Mixed' || !T ? 'Look at every check and capture first. Then find your best move.' : it.tag === 'hanging' ? 'Now punish it. Which of their pieces is not protected well enough?' : T.win || T.habit)}</p>`);
       }
-      function fail() { if (!failed) { failed = true; score(false); } }
-      function score(ok) {
-        const key = own ? own.tag : it.tag || Object.keys(K.TAGS).find(k => K.TAGS[k].themes.some(x => row[4].split(' ').includes(x)));
-        if (key) { const s = (P.themes[key] ??= { ok: 0, n: 0 }); s.n++; s.ok += ok; }
-        if (own) { const k = S.mistakes.findIndex(m => m.id === own.id); if (k >= 0) S.mistakes[k] = K.reschedule(S.mistakes[k], ok); DB.saveMistakes(); }
-        else { P.puzzle = K.newRating(P.puzzle, row[3], ok ? 1 : 0, P.puzzled++ < 20 ? 40 : 20); P.seen = [...P.seen, row[0]].slice(-4000); }
-        $('#pr').textContent = P.puzzle; credit('p');
-      }
-      function finish(text) {
-        locked = true;
-        if (!failed) score(true);
-        sound('good');
-        const f = own ? own.fen : null, why = text || (own ? '' : themeText(row[4], it.tag));
-        talk(`<p class="head">${badge(failed ? 'good' : 'best')}${failed ? 'That\'s the idea' : 'Correct!'}</p><p>${esc(why)}</p>`, failed ? 'happy' : 'wow');
-        ctl(`${own ? `<button data-a="game">${icon('games')}See the game</button>` : ''}<button class="main" data-a="next">Next</button>`);
+      // 1: a question about the position, 2: which piece, 3: the move
+      function clue() {
+        if (locked) return;
+        const u = moves[step], q = K.clue(c.fen(), u), from = u.slice(0, 2), pc = K.NAME[c.get(from).type];
+        if (++clues === 1) { talk(`<p>${esc(q.text)}</p>`); return ready({ marks: q.sq }); }
+        fail();
+        if (clues === 2) { talk(`<p>Use your ${pc} on ${from}.</p><p class="small">${esc(q.text)}</p>`); return ready({ marks: [from] }); }
+        talk(`<p>Play <b>${esc(K.san(c.fen(), u))}</b> and watch what it does.</p>`); ready({ shapes: [arrow(u)] });
       }
       async function tryMove(u) {
         if (locked) return ready();
         locked = true;
         const fen = c.fen(), m = c.move(K.parse(u)); moveSound(m); b.show(c, { last: u });
-        let ok = u === moves[step] || c.isCheckmate(), text = '';
-        if (!ok || own) { talk('<p>Let me see...</p>'); const r = await check(fen, u, moves[step]).catch(() => ({ ok: false, text: 'There is something stronger.' })); if (!alive()) return; if (own) ok = r.ok; text = r.text; if (!own && r.ok) text = 'That is a decent move, but there is one that wins more.'; }
-        if (!ok) {
-          fail(); sound('bad'); b.shapes([mark(u, 'mistake')]); talk(`<p class="head">${badge('mistake')}Not quite</p><p>${esc(text)}</p>`, 'hmm');
-          await wait(1500); if (!alive()) return;
-          c.undo(); locked = false; return ready();
-        }
+        let ok = u === moves[step] || c.isCheckmate(), r = null;
+        if (!ok) { talk('<p>Let me see...</p>'); r = await check(fen, u, moves[step]).catch(() => ({ ok: false, text: 'There is something stronger.' })); if (!alive()) return; if (own) ok = r.ok; }
+        if (!ok) return missed(fen, u, m, r);
         lastU = u; b.show(c, { last: u, shapes: [mark(u, 'best')] }); step++;
-        if (own || step >= moves.length || c.isCheckmate()) return finish(text);
-        talk('<p>Good. Keep going!</p>'); await wait(600); if (!alive()) return;
-        lastU = moves[step++]; moveSound(c.move(K.parse(lastU))); hints = 0; locked = false; ready();
+        if (own || step >= moves.length || c.isCheckmate()) return finish(own && u !== own.best ? r?.text : '');
+        talk('<p class="head">Yes!</p><p>Keep going. How do you finish it?</p>'); await wait(700); if (!alive()) return;
+        lastU = moves[step++]; moveSound(c.move(K.parse(lastU))); clues = 0; locked = false; ready();
+      }
+      // Shows on the board what goes wrong, and waits until the learner is ready.
+      async function missed(fen, u, m, r) {
+        fail(); wrong++; sound('bad'); ctl([], {}); b.shapes([mark(u, 'mistake')]);
+        const q = K.clue(fen, moves[step]), text = r.ok ? `${m.san} is not bad, but there is something stronger.` : r.text;
+        talk(`${head('mistake', 'Not quite')}<p>${esc(text)}</p>${!r.reply && wrong > 1 ? `<p>${esc(q.text)}</p>` : ''}`, 'hmm');
+        if (r.reply) {
+          await wait(900); if (!alive()) return;
+          const d = new Chess(c.fen()); moveSound(d.move(K.parse(r.reply))); b.show(d, { last: r.reply, shapes: [arrow(r.reply, 'red')] });
+        }
+        const back = () => { c.undo(); locked = false; ctl(HELP, help); };
+        ctl([HELP[1], ['clue', 'Clue', 'bulb'], ['again', 'Try again', '', true]], {
+          again: () => { back(); talk(`<p class="head">Try again</p><p>${esc(wrong > 1 ? q.text : 'Before you move, find their best answer.')}</p>`); ready(wrong > 1 ? { marks: q.sq } : {}); },
+          clue: () => { back(); clue(); }, sol: () => { back(); solution(); },
+        });
       }
       async function solution() {
-        fail(); locked = true; const fen = c.fen(), first = moves[step];
-        ctl('');
-        for (; step < moves.length; step++) { await wait(step ? 700 : 200); if (!alive()) return; lastU = moves[step]; moveSound(c.move(K.parse(lastU))); b.show(c, { last: lastU }); }
-        const why = K.describe(fen, first);
-        finish(`The answer was ${K.san(fen, first)}${why ? `. It ${why}` : ''}.`);
-      }
-      $('#ctl').onclick = e => {
-        const a = e.target.closest('[data-a]')?.dataset.a;
-        if (a === 'next') done(!failed);
-        if (a === 'game') go('steps', { id: own.gameId, ply: own.ply + 1 });
         if (locked) return;
-        if (a === 'sol') solution();
-        if (a === 'hint') {
-          const u = moves[step];
-          if (hints++ === 0) { talk(`<p>${esc(own && K.TAGS[own.tag] ? K.TAGS[own.tag].habit : 'Look at every check, then every capture.')}</p><p class="small">Tap Hint again to see which piece to move.</p>`); }
-          else { fail(); talk(`<p>Use your ${K.NAME[c.get(u.slice(0, 2)).type]} on ${u.slice(0, 2)}.</p>`); b.show(c, { free: true, last: lastU, hint: u.slice(0, 2) }); }
-        }
-      };
+        fail(); locked = true; ctl([], {});
+        const s = K.story(start, moves);
+        await replay(b, start, s.steps, own ? null : setup); if (!alive()) return;
+        finish('', true);
+      }
+      function finish(text, shown) {
+        locked = true;
+        if (!failed) save(it, true, row?.[3]);
+        const s = K.story(start, own ? (own.pv?.[0] === own.best ? own.pv : [own.best]) : moves), end = new Chess(start), last = s.steps.filter(x => x.mine).at(-1);
+        sound('good');
+        if (!own) { s.steps.forEach(x => end.move(K.parse(x.u))); if (c.fen() === end.fen()) b.show(end, { last: last.u, shapes: [mark(last.u, 'best'), ...last.hits.map(h => arrow(h, 'red'))] }); }
+        const result = () => {
+          talk(`${head(failed ? 'good' : 'best', shown ? 'Now you know it' : failed ? 'That\'s the idea' : 'Correct!')}<p>${esc(text || s.text)}</p>${own?.text ? `<p><b>${esc(K.san(own.fen, own.played))} in your game:</b> ${esc(own.text)}</p>` : ''}${failed && !own ? `<p><b>${esc(own ? T.habit : K.TAGS[s.tag].win || K.TAGS[s.tag].habit)}</b></p>` : ''}`, failed ? 'happy' : 'wow');
+          ctl([['why', 'Show me why', 'eye'], ...(own ? [['game', 'The game', 'games']] : []), NEXT], {
+            next: () => done(!failed), game: () => go('steps', { id: own.gameId, ply: own.ply + 1 }),
+            why: async () => { ctl([], {}); await replay(b, start, s.steps, own ? null : setup); if (alive()) result(); },
+          });
+        };
+        result();
+      }
       begin();
     });
   }
+
+  function finishLesson() {
+    const graded = results.filter((r, i) => r !== null && !items[i].retry), good = graded.filter(Boolean).length, d = P.puzzle - startRating, t = lesson && P.topics[tag], got = t?.solid && !wasSolid;
+    if (lesson) { DB.today().l = 1; DB.saveP(); }
+    sound('win'); view.className = '';
+    const next = got ? focus() : null, habit = K.TAGS[tag || focus()].habit;
+    view.innerHTML = `<div class="stack" style="padding-top:24px">${say(got ? `<p class="head">You've got it!</p><p>${K.TAGS[tag].title} is solid now. ${next !== tag ? `Next we work on ${K.TAGS[next].title.toLowerCase()}.` : ''}</p>`
+      : `<p class="head">${good === graded.length ? 'Perfect!' : good >= graded.length * .6 ? 'Nice work!' : 'Good effort!'}</p><p>${good < graded.length ? 'The ones you missed come back tomorrow.' : 'Next time I\'ll make it a little harder.'}</p>`, 'wow')}
+      ${lesson ? `<div class="card stack"><b>${K.TAGS[tag].title}</b>${meter(t)}</div>` : ''}
+      <div class="card"><b>Take this into your next game</b><p style="margin-top:8px">${esc(habit)}</p></div>
+      <div class="row"><div class="card stat grow"><b class="num">${good} of ${graded.length}</b><span class="dim small">Right first time</span></div><div class="card stat grow"><b class="num">${P.puzzle} <span class="${d >= 0 ? 'up' : 'down'}" style="font-size:18px">${d >= 0 ? '+' : ''}${d}</span></b><span class="dim small">Puzzle rating</span></div></div>
+      <button class="btn go big" id="play">Try it in a game</button><div class="row"><button class="btn" id="more">Train more</button><button class="btn" id="home">Home</button></div></div>`;
+    $('#play').onclick = () => (S.P.current ? go('game') : go('play')); $('#more').onclick = () => go('session', { kind: got ? 'today' : kind, tag }, { replace: true }); $('#home').onclick = () => go('home');
+  }
 };
-const THEME_TEXT = {
-  mateIn1: 'Checkmate in one. Always look at checks first.', mateIn2: 'A checkmate in two. Checks leave few answers, so they are easy to plan.', mateIn3: 'A three-move checkmate. You planned far ahead.',
-  backRankMate: 'The king was stuck behind its own pawns. That is a back rank checkmate.', fork: 'A fork: one piece attacked two things at once.', skewer: 'A skewer: the front piece had to move, and the one behind it fell.',
-  pin: 'A pin: the piece could not move without losing something bigger.', discoveredAttack: 'A discovered attack: one piece moved and the one behind it did the damage.', trappedPiece: 'That piece had nowhere to run.',
-  hangingPiece: 'That piece had no protection. Free captures win games.', capturingDefender: 'You removed the defender, and everything behind it fell.', defensiveMove: 'A strong defensive move. Good defence wins games too.',
-  advancedPawn: 'A pawn close to the last rank is worth a lot.', pawnEndgame: 'In pawn endings, every single king step matters.', rookEndgame: 'Rook endings are the most common ones. Good to know.', exposedKing: 'A king without cover is always a target.', quietMove: 'No check, no capture, and still winning. Those are the hardest to see.', opening: 'Traps like this happen in real openings.',
-};
-const themeText = (t, tag) => THEME_TEXT[[...(K.TAGS[tag]?.themes || []), ...Object.keys(THEME_TEXT)].find(k => THEME_TEXT[k] && t.split(' ').includes(k))] || 'Well found.';
 
 // ---------- progress ----------
 function chart(pts) {
@@ -680,7 +835,7 @@ addEventListener('unhandledrejection', e => { console.error(e.reason); toast(e.r
 async function start() {
   await DB.load();
   ver = (await fetch('version.json').then(r => r.json())).v;
-  [lib, openings] = await Promise.all(['puzzles', 'openings'].map(f => fetch(`data/${f}.json`).then(r => r.json())));
+  [lib, openings, drills] = await Promise.all(['puzzles', 'openings', 'drills'].map(f => fetch(`data/${f}.json`).then(r => r.json())));
   eng = Engine.worker('engine/stockfish.js');
   tabs.innerHTML = TABS.map(([n, t, i]) => `<button data-t="${n}">${icon(i)}${t}</button>`).join('');
   tap('button', b => go(b.dataset.t), tabs);

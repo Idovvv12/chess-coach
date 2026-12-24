@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Chess } from '../www/vendor/chess.js';
 import * as K from '../www/js/coach.js';
+import { LESSONS } from '../www/js/lessons.js';
 import { nodeEngine } from './node-engine.mjs';
 
 const load = f => JSON.parse(readFileSync('www/data/' + f));
@@ -59,9 +60,57 @@ assert.ok(rev.acc.w > rev.acc.b);
 const sum = K.summarize(rev, 'b'), weak = K.weakSpots([{ sum }]), mist = K.mistakePuzzles(game, rev);
 console.log('  lesson:', K.lesson(rev).text); assert.ok(weak.length && mist.length);
 
-// practice
-const s = K.buildSession({ lib, mistakes: mist, weak, rating: 800, seen: new Set() });
-assert.equal(s.length, 10); assert.ok(s[0].own); assert.equal(new Set(s.map(x => x.own?.id || x.lib[0])).size, 10);
+// lesson cards: legal positions, arrows that start on a piece, and answers the engine agrees with
+assert.deepEqual(Object.keys(LESSONS).sort(), Object.keys(K.TAGS).sort());
+for (const [tag, cards] of Object.entries(LESSONS)) for (const [i, k] of cards.entries()) {
+  const at = `${tag} card ${i + 1}`, c = new Chess(k.fen), used = [...(k.a || []), ...(k.r || [])];
+  assert.ok(!c.isGameOver(), at);
+  used.forEach(u => assert.ok(c.get(u.slice(0, 2)) || used.some(x => x.slice(2) === u.slice(0, 2)), `${at}: arrow ${u} starts nowhere`));
+  if (i < 2) { if (k.a) { const u = k.a[0], pre = await K.evaluate(eng, k.fen, O); const n = new Chess(k.fen); n.move(K.parse(u)); const post = await K.evaluate(eng, n.fen(), O), j = K.judge({ fen: k.fen, uci: u, pre, post }); console.log(`  ${at}: ${K.san(k.fen, u)} loses ${j.loss.toFixed(0)}%`); } continue; }
+  assert.ok(k.play || k.any || k.safe, at);
+  for (const u of k.safe ? [] : k.any || [k.play]) {
+    const r = await ask(k.fen, u); console.log(`  ${at}: ${K.san(k.fen, u)} ${r.cls} (${r.loss.toFixed(1)}) ${K.describe(k.fen, u)} | ${K.clue(k.fen, u).text}`);
+    assert.ok(r.loss < 5, `${at}: ${u} is not good enough`);
+  }
+  if (k.safe) { const ok = c.moves({ verbose: true }).filter(m => { const n = new Chess(k.fen); n.move(m.san); return !K.winnable(n).length; }).map(m => m.san); console.log(`  ${at}: safe moves ${ok}`); assert.ok(ok.length); }
+}
+
+// questions and stories must exist and make sense for the whole library
+const kinds = {}, tStory = Date.now();
+for (const p of lib) {
+  const mv = p[2].split(' '), c = new Chess(p[1]); c.move(K.parse(mv[0]));
+  const st = K.story(c.fen(), mv.slice(1)); assert.ok(K.TAGS[st.tag] && !/undefined|null|  /.test(st.text) && st.text.length > 8, st.text);
+  for (let i = 1; i < mv.length; i += 2) { const q = K.clue(c.fen(), mv[i]); assert.ok(!/undefined|null/.test(q.text) && q.sq.every(x => /^[a-h][1-8]$/.test(x)), q.text); assert.ok(!q.sq.includes(mv[i].slice(0, 2)) || c.get(mv[i].slice(0, 2)).type === 'p' || /king|threaten checkmate/.test(q.text), q.text); if (i === 1) { const k = q.text.replace(/\b[a-h][1-8]\b|\d+/g, '#').slice(0, 34); kinds[k] = (kinds[k] || 0) + 1; } c.move(K.parse(mv[i])); if (mv[i + 1]) c.move(K.parse(mv[i + 1])); }
+}
+console.log(`  stories took ${Date.now() - tStory}ms`, Object.entries(kinds).sort((a, b) => b[1] - a[1]).slice(0, 14));
+for (const p of [lib[300], lib[1200], lib[1900], lib[2600]]) { const c = new Chess(p[1]), mv = p[2].split(' '); c.move(K.parse(mv[0])); console.log(`  ${p[3]} ${p[4]}: ${K.clue(c.fen(), mv[1]).text} -> ${K.story(c.fen(), mv.slice(1)).text}`); }
+
+{ const c = new Chess('6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1'); c.move('Ra8#'); assert.equal(K.mateWhy(c), 'Its own pieces block 3 squares, and your rook covers the rest.'); }
+
+// a wrong puzzle move is judged by their best answer, even when a checkmate was missed
+for (const [fen, uci, want] of [['r4rk1/2p3pp/p1Q1Nq2/4p1B1/3p4/8/PPP2PPP/R5K1 b - - 0 1', 'f6g5', /Nxg5.*costs you [67] points/], ['6k1/5ppp/8/3n4/8/1B6/5PPP/6K1 w - - 0 1', 'g1f1', null]]) {
+  const n = new Chess(fen); n.move(K.parse(uci)); const p = K.punish({ fen, uci, post: await K.evaluate(eng, n.fen(), O) }); console.log('  punish:', p?.text);
+  want ? assert.match(p.text, want) : assert.equal(p, null);
+}
+
+// "is it safe?" drills
+const drills = load('drills.json'); assert.ok(drills.length > 500);
+for (const d of drills) { const c = new Chess(d[1]); c.move(K.parse(d[2])); if (d[7]) d[7].split(' ').forEach(u => c.move(K.parse(u))); assert.ok(d[3] ? !d[7] : d[7] && K.TAGS[d[4]]); }
+const ds = K.pickDrills(drills, { n: 10, rating: 700 }); assert.equal(new Set(ds.map(d => d[0])).size, 10); assert.ok(ds.some(d => d[3]) && ds.some(d => !d[3]));
+
+// one topic at a time
+let T = K.freshTopic(900); assert.equal(T.r, 800);
+assert.equal(K.pickFocus([], {}, null), 'hanging');
+assert.equal(K.pickFocus([{ tag: 'fork', share: .5 }], {}, 'hanging'), 'fork', 'an untouched default gives way to a real weak spot');
+assert.equal(K.pickFocus([{ tag: 'fork', share: .5 }], { hanging: T }, 'hanging'), 'hanging', 'a started topic is finished first');
+for (const tag of Object.keys(K.TAGS)) {
+  const first = K.buildLesson({ lib, drills, tag, topic: T, mistakes: mist, redo: [], seen: new Set() });
+  assert.equal(first.filter(x => x.card).length, 3); assert.ok(first.length >= 9 && first.length <= 16, tag + first.length);
+  const later = K.buildLesson({ lib, drills, tag, topic: { ...T, taught: 1 }, mistakes: [], redo: [{ id: lib[5][0], tag, box: 0, due: 0 }], seen: new Set() });
+  assert.ok(!later.some(x => x.card) && later.some(x => x.redo)); const ids = later.map(x => x.lib?.[0] || x.drill?.[0] || JSON.stringify(x.loose)); assert.equal(new Set(ids).size, ids.length);
+}
+for (let i = 0; i < 9; i++) T = K.practise(T, true, T.r); assert.equal(T.solid, 0); T = K.practise(T, true, T.r); assert.ok(T.solid && T.r > 900);
+assert.notEqual(K.pickFocus([{ tag: 'hanging', share: .9 }], { hanging: T }, 'hanging'), 'hanging', 'solid topics rest');
 let p = { box: 0, due: 0 }; const D = 864e5;
 p = K.reschedule(p, true, 0); assert.equal(p.due, D); p = K.reschedule(p, true, 0); assert.equal(p.due, 3 * D);
 p = K.reschedule(p, false, 0); assert.equal(p.due, D); assert.equal(p.box, 0);

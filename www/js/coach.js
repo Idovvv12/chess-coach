@@ -1,6 +1,7 @@
 // The coach's brain: judging moves, explaining them, finding weak spots, choosing puzzles, playing at a level.
 // No DOM here, so it can be tested in Node (npm test).
 import { Chess } from '../vendor/chess.js';
+import { LESSONS } from './lessons.js';
 
 export const VAL = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
 export const NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
@@ -308,6 +309,18 @@ export function explain({ fen, uci, pre, post, cls, who = 'your opponent', ply =
   return out('positional', `This makes your position a bit worse.${replySan ? ` ${who === 'me' ? 'My' : "Your opponent's"} best answer is ${replySan}.` : ''}`, 'allowed');
 }
 
+// What goes wrong right after a weak move: { text, reply }, or null when it only misses something better.
+export function punish({ fen, uci, post }) {
+  const c = new Chess(fen), m = c.move(parse(uci)), top = post.lines[0], reply = top.pv[0];
+  if (!reply) return null;
+  const after = c.fen(), r = san(after, reply), won = (m.captured ? VAL[m.captured] : 0) + (m.promotion ? VAL[m.promotion] - 1 : 0);
+  if (top.mate > 0) return { reply, text: top.mate === 1 ? `After ${m.san} they play ${r}, and that is checkmate.` : `After ${m.san} they play ${r}, and checkmate follows soon.` };
+  const net = pvMaterial(after, top.pv) - won;
+  if (net < 1) return null;
+  const why = describe(after, reply, 'their', 'your');
+  return { reply, text: `After ${m.san} they play ${r}${why ? `, which ${why}` : ''}. That costs you ${net} point${net > 1 ? 's' : ''}.` };
+}
+
 // ---------- full game review ----------
 // game: { moves: [uci], color: 'w'|'b' }
 export async function reviewGame(game, engine, { openings = {}, onProgress = () => {}, depth = 13, movetime = 300, cancelled = () => false } = {}) {
@@ -396,17 +409,17 @@ export const TAGS = {
     steps: ['Follow each bishop, rook and queen line through the first piece to the second.', 'A pinned piece is a bad defender. Attack it again.', 'Keep your king and queen off open lines with enemy rooks and bishops.'] },
   discovered: { title: 'Discovered attacks', themes: ['discoveredAttack'], habit: 'When a piece moves, check what opened up behind it.',
     steps: ['Find pieces hiding behind another piece on the same line.', 'Move the front piece with a check or a capture to win time.', 'When your opponent moves, look at the line that just opened.'] },
-  trapped: { title: 'Trapped pieces', themes: ['trappedPiece'], habit: 'Before going deep into enemy territory, make sure there is a way back.',
+  trapped: { title: 'Trapped pieces', themes: ['trappedPiece'], habit: 'Before going deep into enemy territory, make sure there is a way back.', win: 'When an enemy piece has few safe squares, take away the last one.',
     steps: ['Count the safe squares your piece has after the move.', 'Don\'t grab far-away pawns with your queen or bishop unless you can get out.', 'If an enemy piece has few safe squares, attack it with a pawn.'] },
-  backRank: { title: 'Back rank checkmates', themes: ['backRankMate'], habit: 'Give your king an escape square with a small pawn move.',
+  backRank: { title: 'Back rank checkmates', themes: ['backRankMate'], habit: 'Give your king an escape square with a small pawn move.', win: 'When their king is stuck behind its own pawns, look for a check on the last rank.',
     steps: ['After castling, play h3 or h6 when you have a quiet moment.', 'Keep a rook on your first rank while enemy rooks and queens are around.', 'If their king is stuck behind its own pawns, look for a rook or queen check on the last rank.'] },
   mate: { title: 'Missing checkmates', themes: ['mateIn1', 'mateIn2', 'mateIn3'], habit: 'Look at every check before you choose a move.',
     steps: ['List every check you have, even ones that lose a piece.', 'For each check, count the squares the king can run to.', 'Bring one more piece near the king before you attack.'] },
-  king: { title: 'King safety', themes: ['exposedKing', 'defensiveMove', 'mateIn2'], habit: 'Before each move, check what checks your opponent has.',
+  king: { title: 'King safety', themes: ['exposedKing', 'defensiveMove', 'mateIn2'], habit: 'Before each move, check what checks your opponent has.', win: 'Kings without cover are targets. Look at every check, yours and theirs.',
     steps: ['Castle in your first 10 moves.', 'Don\'t push the pawns in front of your castled king without a reason.', 'When enemy pieces gather near your king, trade some of them off.'] },
   opening: { title: 'Opening play', themes: ['opening'], habit: 'Bring out all your pieces and castle before you attack.',
     steps: ['Put a pawn in the center.', 'Bring out knights and bishops, each one once.', 'Castle, then connect your rooks. Keep the queen home until then.'] },
-  endgame: { title: 'Endgames', themes: ['pawnEndgame', 'rookEndgame', 'advancedPawn'], habit: 'When queens are gone, bring your king to the center.',
+  endgame: { title: 'Endgames', themes: ['pawnEndgame', 'rookEndgame', 'advancedPawn'], habit: 'When queens are gone, bring your king to the center.', win: 'Look for a pawn that nobody can stop, then push it.',
     steps: ['Use your king as a fighting piece.', 'Push passed pawns, with the king in front helping.', 'Put rooks behind passed pawns, yours or theirs.'] },
   calc: { title: 'Looking ahead', themes: ['mateIn2', 'fork', 'capturingDefender', 'quietMove'], habit: 'Pick your move, then find your opponent\'s best answer before you play it.',
     steps: ['For each idea, check in order: checks, captures, threats.', 'Imagine your move is already on the board, then find their most annoying reply.', 'Follow captures to the end and count who came out ahead.'] },
@@ -461,15 +474,123 @@ export function pickPuzzles(lib, { n, rating, themes, seen = new Set(), rnd = Ma
   return pool.map(p => [Math.abs(p[3] - rating) + rnd() * 120, p]).sort((a, b) => a[0] - b[0]).slice(0, n).map(x => x[1]);
 }
 
-// Today's set: own mistakes that are due, then puzzles for the biggest weak spots, then a mixed one.
-export function buildSession({ lib, mistakes, weak, rating, seen, n = 10, now = Date.now(), rnd = Math.random }) {
-  const own = mistakes.filter(p => !p.done && p.due <= now).sort((a, b) => a.due - b.due).slice(0, Math.ceil(n * 0.4)).map(p => ({ own: p }));
-  const used = new Set(seen), left = n - own.length, spots = weak.slice(0, 3), res = [...own];
-  const take = (k, themes, tag) => pickPuzzles(lib, { n: k, rating, themes, seen: used, rnd }).forEach(p => { used.add(p[0]); res.push({ lib: p, tag }); });
-  const shares = [0.5, 0.25, 0.15];
-  spots.forEach((s, i) => take(Math.round(left * shares[i]), TAGS[s.tag].themes, s.tag));
-  if (res.length < n) take(n - res.length);
-  return res.slice(0, n);
+// ---------- questions and explanations for one position ----------
+const count = (n, w) => `${n || 'no'} ${w}${n === 1 ? '' : 's'}`;
+
+// A question that leads to the move `u` without giving it away. sq: squares worth marking.
+export function clue(fen, u) {
+  const c = new Chess(fen), all = c.moves({ verbose: true }), m = all.find(x => toUci(x) === u), mt = motifs(fen, u)[0];
+  const them = other(c.turn()), at = p => `${NAME[p.type]} on ${p.square}`, sq = mt?.targets?.map(p => p.square) || [];
+  switch (mt?.k) {
+    case 'mate': return { text: 'Their king has very few squares left. Which check leaves it none?', sq: c.findPiece({ type: 'k', color: them }) };
+    case 'promotion': return { text: 'One of your pawns is almost there. What can it become?', sq: [m.from] };
+    case 'free': return { text: `One of their ${mt.piece === 'p' ? 'pawns' : 'pieces'} has no protection. Which one can you take?`, sq: [] };
+    case 'wins': return { text: `Look at the ${NAME[mt.piece]} on ${mt.sq}. Count who attacks it and who protects it.`, sq: [mt.sq] };
+    case 'fork': return { text: `Look at the ${list(mt.targets.slice(0, 2).map(at)).replace(' and ', ' and the ')}. Can one piece attack both?`, sq: sq.slice(0, 2) };
+    case 'pin': case 'skewer': return { text: `The ${at(mt.targets[0])} and the ${at(mt.targets[1])} stand on one line. Which piece can use that?`, sq };
+    case 'discovered': return { text: 'One of your pieces blocks another one. What opens up if it moves away?', sq };
+    case 'trapped': return { text: `Their ${NAME[mt.piece]} on ${mt.sq} has almost nowhere to go. How do you catch it?`, sq: [mt.sq] };
+  }
+  if (c.inCheck()) return { text: 'You are in check. You can move, block or take. Which one keeps everything safe?', sq: [] };
+  if (!m.captured && !/[+#]/.test(m.san)) { // a quiet move often answers a threat
+    const f = flip(c), hung = f && winnable(f).find(p => VAL[p.type] >= 3);
+    if (f && f.moves().some(x => x.endsWith('#'))) return { text: 'They threaten checkmate. Where, and which move stops it?', sq: c.findPiece({ type: 'k', color: c.turn() }) };
+    if (hung) return { text: `They attack your ${at(hung)}. What is the best way to deal with that?`, sq: hung.square === m.from ? [] : [hung.square] };
+  }
+  const checks = all.filter(x => /[+#]/.test(x.san)).length, caps = all.filter(x => x.captured).length;
+  return { text: m.captured || /[+#]/.test(m.san)
+    ? `You have ${count(checks, 'check')} and ${count(caps, 'capture')}. Try each one in your head and picture their answer.`
+    : 'This time no check or capture works. Look for a quiet move that makes a threat they can\'t stop.', sq: [] };
+}
+
+// Why a finished position is checkmate: what blocks the king, what covers the rest.
+export function mateWhy(c) {
+  const them = c.turn(), us = other(them), k = c.findPiece({ type: 'k', color: them })[0], free = new Chess(c.fen()), by = new Set();
+  let blocked = 0, open = 0;
+  free.remove(k); // so that lines go through the king's square
+  for (const d of DIRS.q) {
+    const x = k.charCodeAt(0) - 97 + d[0], y = +k[1] + d[1], sq = String.fromCharCode(97 + x) + y;
+    if (x < 0 || x > 7 || y < 1 || y > 8) continue;
+    if (c.get(sq)?.color === them) { blocked++; continue; }
+    open++; const a = free.attackers(sq, us).map(q => c.get(q).type).sort((p, q) => VAL[q] - VAL[p]); if (a.length) by.add(a[0]);
+  }
+  const who = list([...by].map(t => `your ${NAME[t]}`)), cover = by.size > 1 ? 'cover' : 'covers';
+  if (!open) return 'The king is locked in by its own pieces.';
+  return blocked ? `Its own pieces block ${blocked} square${blocked > 1 ? 's' : ''}, and ${who} ${cover} the rest.` : `${who[0].toUpperCase() + who.slice(1)} ${cover} every square around the king.`;
+}
+
+// Retells a solution move by move. The side to move in `fen` is the learner.
+const BIG = new Set(['mate', 'fork', 'pin', 'skewer', 'discovered', 'trapped', 'promotion']);
+export function story(fen, moves) {
+  const c = new Chess(fen), steps = moves.map((u, i) => {
+    const before = c.fen(), mine = i % 2 === 0, mt = motifs(before, u)[0], why = describe(before, u, mine ? 'your' : 'their', mine ? 'the' : 'your'), m = c.move(parse(u));
+    return { u, san: m.san, mine, tag: mt?.k === 'mate' ? (mt.backRank ? 'backRank' : 'mate') : MOTIF_TAG[mt?.k], big: BIG.has(mt?.k), why, hits: ['fork', 'pin', 'skewer'].includes(mt?.k) ? mt.targets.map(p => m.to + p.square) : [],
+      text: mine ? `${m.san}${why ? ` ${why}` : ' keeps up the pressure'}.` : `They answer ${m.san}${why ? `, which ${why}` : ''}.` };
+  });
+  const mine = steps.filter(s => s.mine), key = mine.find(s => s.big) || mine[0], net = c.isCheckmate() ? 0 : pvMaterial(fen, moves, moves.length);
+  const lead = key === mine[0] ? key.text : `${mine[0].text} Then ${key.text}`;
+  const end = c.isCheckmate() ? `${/checkmate/.test(lead) ? '' : 'It ends in checkmate. '}${mateWhy(c)}` : net > 0 && mine.length > 1 ? `That wins ${net} point${net > 1 ? 's' : ''}.` : '';
+  return { steps, key, tag: c.isCheckmate() ? mine.at(-1).tag : key.tag || 'calc', text: [lead, end].filter(Boolean).join(' ') };
+}
+
+// Pieces (not pawns or kings) of one color that nobody protects.
+export const loose = (c, color) => pieces(c, color).filter(p => !'pk'.includes(p.type) && !c.attackers(p.square, color).length).map(p => p.square);
+
+// ---------- one topic at a time ----------
+export const GOAL = 8; // right answers out of the last 10 before moving on
+const REST = 14 * DAY, ORDER = ['hanging', 'free', 'fork', 'mate', 'backRank', 'pin', 'king', 'discovered', 'trapped', 'calc', 'endgame', 'opening', 'positional'];
+export const freshTopic = rating => ({ r: Math.max(450, rating - 100), last: [], taught: 0, solid: 0 });
+export const topicScore = t => (t?.last || []).reduce((a, b) => a + b, 0);
+export function practise(t, ok, rating, now = Date.now()) {
+  const n = { ...t, r: newRating(t.r, rating, ok ? 1 : 0, 40), last: [...t.last, ok ? 1 : 0].slice(-10) };
+  if (n.last.length === 10 && topicScore(n) >= GOAL) n.solid = now;
+  return n;
+}
+// Stays on a topic until it is solid, then takes the next biggest weak spot.
+export function pickFocus(weak, topics, cur, now = Date.now()) {
+  if (cur && topics[cur] && !topics[cur].solid) return cur;
+  const resting = t => topics[t]?.solid && now - topics[t].solid < REST;
+  return [...weak.filter(w => w.share >= 0.05).map(w => w.tag), ...ORDER].find(t => !resting(t)) || ORDER[0];
+}
+
+// How many of each exercise a topic gets: [find loose pieces, "is it safe?", puzzles]
+const PLAN = { hanging: [2, 5, 2], free: [2, 1, 5], king: [0, 4, 3], backRank: [0, 3, 4], endgame: [0, 0, 6], opening: [0, 0, 6], positional: [0, 0, 6] };
+// For these the danger check itself is the skill, so it counts toward the goal.
+export const SAFETY = new Set(['hanging', 'king', 'backRank']);
+
+// Drill row: [id, fen, move, safe, tag, rating, text, answer line]
+export function pickDrills(drills, { n, tag, rating, seen = new Set(), rnd = Math.random }) {
+  const near = d => Math.abs(d[5] - rating) + rnd() * 250;
+  const best = (f, k) => drills.filter(d => f(d) && !seen.has(d[0])).map(d => [near(d), d]).sort((a, b) => a[0] - b[0]).slice(0, k).map(x => x[1]);
+  const bad = Math.min(n, Math.max(1, Math.round(n / 2 + (rnd() - 0.5)))); // not always half, so counting doesn't help
+  let out = best(d => !d[3] && (!tag || d[4] === tag), bad);
+  if (out.length < bad) out = [...out, ...best(d => !d[3] && d[4] !== tag, bad - out.length)];
+  return [...out, ...best(d => d[3], n - out.length)].map(d => [rnd(), d]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+}
+function pickLoose(lib, n, whose, rnd) {
+  const out = [];
+  for (let i = 0; i < 200 && out.length < n; i++) {
+    const c = new Chess(lib[Math.floor(rnd() * lib.length)][1]), side = whose === 'mine' ? c.turn() : other(c.turn()), sq = loose(c, side);
+    if (sq.length >= 1 && sq.length <= 3 && !c.inCheck()) out.push({ loose: { fen: c.fen(), side, sq, mine: whose === 'mine' } });
+  }
+  return out;
+}
+
+// A lesson on one topic: the idea, spotting it, solving it, then old mistakes that are due.
+export function buildLesson({ lib, drills, tag, topic, mistakes, redo, seen, now = Date.now(), rnd = Math.random }) {
+  const [nl, ns, np] = PLAN[tag] || [0, 2, 5], aim = topic.r - 120; // easy enough to get about 7 of 10 right
+  const due = a => a.filter(p => !p.done && p.due <= now).sort((a, b) => (b.tag === tag) - (a.tag === tag) || a.due - b.due), again = due(redo).filter(r => lib.some(p => p[0] === r.id));
+  const used = new Set([...seen, ...again.map(r => r.id)]), themes = TAGS[tag].themes, mates = themes.some(t => /mate/i.test(t));
+  const fit = mates ? lib : lib.filter(p => !/mate/i.test(p[4])); // a checkmate would hide the idea of the lesson
+  const own = due(mistakes).slice(0, again.length ? 2 : 3).map(p => ({ own: p, tag: p.tag, part: 'Review' }));
+  const old = again.slice(0, 3 - own.length).map(r => ({ lib: lib.find(p => p[0] === r.id), tag: r.tag, redo: r.id, part: 'Review' }));
+  return [
+    ...(topic.taught ? [] : LESSONS[tag].map((card, i, a) => ({ card, last: i === a.length - 1, tag, part: 'Learn' }))),
+    ...pickLoose(lib, nl, tag === 'hanging' ? 'mine' : 'theirs', rnd).map(x => ({ ...x, tag, part: 'Spot it' })),
+    ...pickDrills(drills, { n: ns, tag, rating: aim, seen: used, rnd }).map(d => ({ drill: d, tag, part: 'Spot it' })),
+    ...pickPuzzles(fit, { n: np, rating: aim, themes, seen: used, rnd }).sort((a, b) => a[3] - b[3]).map((p, i) => ({ lib: p, tag, part: 'Solve', guide: !i && topic.last.length < 5 })),
+    ...own, ...old,
+  ];
 }
 
 // ---------- rating ----------

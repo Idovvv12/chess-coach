@@ -18,6 +18,7 @@ const FRESH = {
   onboarded: false, level: 800, played: 0, puzzle: 900, puzzled: 0, seen: [], ccUser: '', ccChecked: 0,
   remind: { on: true, time: '18:00' }, days: {}, hist: [], coach: 'full', sound: true, themes: {}, current: null,
   setup: { color: 'random', diff: 0 },
+  topics: {}, focus: null, redo: [], // topic -> { r, last, taught, solid }; redo = library puzzles to try again
 };
 export async function load() {
   db = await open();
